@@ -1,0 +1,48 @@
+name: grep 234 validation ablation
+on:
+  push:
+    branches: ['tmp/ci-grep-234-ablation-20261210']
+permissions:
+  contents: read
+jobs:
+  measure:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: runner
+      - uses: actions/checkout@v4
+        with:
+          repository: uutils/grep
+          ref: ab2b542d9437ff205fc1980d9131406a15e904f0
+          path: base
+      - uses: actions/checkout@v4
+        with:
+          repository: MaxonT/grep
+          ref: 7aab9c24eb8c5d2e4c32ca6612d4b9a6ab523153
+          path: head
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build base and PR head
+        shell: bash
+        run: |
+          cargo build --manifest-path base/Cargo.toml --release --locked --bin grep
+          cp base/target/release/grep base-bin
+          cargo build --manifest-path head/Cargo.toml --release --locked --bin grep
+          cp head/target/release/grep head-bin
+      - name: Build diagnostic ablation, valid UTF-8 corpus only
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('head/src/matcher.rs')
+          s = p.read_text()
+          old = "    fn segments(&self, line: &[u8]) -> Option<Vec<(usize, usize)>> {\n        if self.byte_locale {\n            None\n        } else {\n            utf8_segments(line)\n        }\n    }"
+          new = "    fn segments(&self, _line: &[u8]) -> Option<Vec<(usize, usize)>> {\n        None\n    }"
+          assert s.count(old) == 1
+          p.write_text(s.replace(old, new))
+          PY
+          cargo build --manifest-path head/Cargo.toml --release --locked --bin grep
+          cp head/target/release/grep no-validation-bin
+      - name: Compare alternating runs
+        run: python3 runner/.github/grep-234-ablation.py
