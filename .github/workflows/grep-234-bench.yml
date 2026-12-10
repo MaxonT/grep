@@ -1,0 +1,25 @@
+name: Paired grep performance investigation
+on:
+  push:
+    branches: ['tmp/ci-grep-234-paired']
+jobs:
+  paired:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: head
+      - uses: actions/checkout@v4
+        with:
+          ref: ab2b542d9437ff205fc1980d9131406a15e904f0
+          path: base
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build base
+        working-directory: base
+        run: cargo build --release --locked --bin grep
+      - name: Build head
+        working-directory: head
+        run: cargo build --release --locked --bin grep
+      - name: Alternate measurements on one runner
+        run: python3 head/.github/grep-234-bench.py
