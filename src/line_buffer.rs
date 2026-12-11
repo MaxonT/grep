@@ -17,6 +17,8 @@ pub struct LineBuffer {
     scan: usize,
     /// End of the current valid data in `buffer`.
     end: usize,
+    /// Exclusive end of a UTF-8-valid prefix of the current buffer.
+    valid_utf8_end: usize,
 
     /// Absolute file offset of `buffer[pos]`.
     next_line_start: u64,
@@ -34,6 +36,7 @@ impl LineBuffer {
             beg: 0,
             scan: 0,
             end: 0,
+            valid_utf8_end: 0,
 
             next_line_start: 0,
             eof: false,
@@ -46,6 +49,7 @@ impl LineBuffer {
         self.beg = 0;
         self.scan = 0;
         self.end = 0;
+        self.valid_utf8_end = 0;
         self.next_line_start = 0;
         self.eof = false;
     }
@@ -55,6 +59,16 @@ impl LineBuffer {
     /// Otherwise, returns `Ok(Some((line, line_start)))`, where `line` is the line read (without the
     /// `line_terminator`), and `line_start` is the absolute byte offset of the start of the line.
     pub fn read_line(&mut self, file: &mut File) -> io::Result<Option<(&[u8], u64)>> {
+        self.read_line_checked(file, false)
+            .map(|line| line.map(|(bytes, offset, _)| (bytes, offset)))
+    }
+
+    /// The validity flag is true only if the line is known to be valid UTF-8.
+    pub(crate) fn read_line_checked(
+        &mut self,
+        file: &mut File,
+        check_utf8: bool,
+    ) -> io::Result<Option<(&[u8], u64, bool)>> {
         if self.eof {
             return Ok(None);
         }
@@ -69,7 +83,11 @@ impl LineBuffer {
                 self.beg = end + 1;
                 self.scan = self.beg;
                 self.next_line_start += (self.beg - beg) as u64;
-                return Ok(Some((line, line_start)));
+                return Ok(Some((
+                    line,
+                    line_start,
+                    check_utf8 && end <= self.valid_utf8_end,
+                )));
             }
 
             // `buffer[pos..end]` has no terminator. Remember that for the next scan.
@@ -80,6 +98,7 @@ impl LineBuffer {
             // or they'll be very fast with big chunks and we want to maximize the amount of space per syscall.
             if self.beg > 0 {
                 self.buffer.copy_within(self.beg..self.end, 0);
+                self.valid_utf8_end = self.valid_utf8_end.saturating_sub(self.beg);
                 self.end -= self.beg;
                 self.scan -= self.beg;
                 self.beg = 0;
@@ -105,10 +124,21 @@ impl LineBuffer {
                     let line = &self.buffer[self.beg..self.end];
                     let line_start = self.next_line_start;
                     self.eof = true; // shortcut the next call to read_line()
-                    Ok(Some((line, line_start)))
+                    Ok(Some((
+                        line,
+                        line_start,
+                        check_utf8 && self.end <= self.valid_utf8_end,
+                    )))
                 };
             }
             self.end += n;
+            self.valid_utf8_end = if check_utf8 {
+                std::str::from_utf8(&self.buffer[..self.end])
+                    .err()
+                    .map_or(self.end, |err| err.valid_up_to())
+            } else {
+                0
+            };
         }
     }
 
@@ -224,6 +254,52 @@ mod tests {
             out.push((chunk.to_vec(), start));
         }
         out
+    }
+
+    #[test]
+    fn checked_lines_never_report_invalid_input_as_valid() {
+        for (terminator, content) in [
+            (b'\n', &b"valid\ninvalid\xff\nvalid\ninvalid\xe2"[..]),
+            (b'\0', &b"valid\0invalid\xff\0valid\0invalid\xe2"[..]),
+        ] {
+            let mut lb = LineBuffer::new(terminator);
+            let mut input = temp_input(content);
+            let mut flags = Vec::new();
+            while let Some((line, _, valid)) = lb.read_line_checked(&mut input.file, true).unwrap()
+            {
+                if valid {
+                    assert!(std::str::from_utf8(line).is_ok());
+                }
+                flags.push(valid);
+            }
+            assert_eq!(flags, [true, false, false, false]);
+        }
+    }
+
+    #[test]
+    fn checked_lines_handle_split_multibyte_and_compaction_at_eof() {
+        let mut content = vec![b'x'; 128 * 1024 - 1];
+        content.extend_from_slice("é\n".as_bytes());
+        content.extend_from_slice(b"bad\xff");
+        let mut lb = LineBuffer::new(b'\n');
+        let mut input = temp_input(&content);
+        let (line, _, valid) = lb
+            .read_line_checked(&mut input.file, true)
+            .unwrap()
+            .unwrap();
+        assert!(valid);
+        assert!(std::str::from_utf8(line).is_ok());
+        let (line, _, valid) = lb
+            .read_line_checked(&mut input.file, true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(line, b"bad\xff");
+        assert!(!valid);
+        assert!(
+            lb.read_line_checked(&mut input.file, true)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
