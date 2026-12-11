@@ -133,9 +133,10 @@ impl LineBuffer {
             }
             self.end += n;
             self.valid_utf8_end = if check_utf8 {
-                std::str::from_utf8(&self.buffer[..self.end])
+                let validated = self.valid_utf8_end;
+                validated + std::str::from_utf8(&self.buffer[validated..self.end])
                     .err()
-                    .map_or(self.end, |err| err.valid_up_to())
+                    .map_or(self.end - validated, |err| err.valid_up_to())
             } else {
                 0
             };

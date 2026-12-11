@@ -1,0 +1,65 @@
+name: grep 234 incremental UTF-8 prototype
+on:
+  push:
+    branches: ['tmp/ci-grep234-stream-20261210']
+permissions:
+  contents: read
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: prototype
+      - uses: actions/checkout@v4
+        with:
+          repository: MaxonT/grep
+          ref: 7aab9c24eb8c5d2e4c32ca6612d4b9a6ab523153
+          path: original
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Boundary and existing UTF-8 regression tests
+        run: |
+          cargo test --manifest-path prototype/Cargo.toml --locked checked_lines_
+          cargo test --manifest-path prototype/Cargo.toml --locked invalid_utf8
+          cargo test --manifest-path prototype/Cargo.toml --locked byte_locales
+      - name: Build PR head and prototype
+        run: |
+          cargo build --manifest-path original/Cargo.toml --release --locked --bin grep
+          cargo build --manifest-path prototype/Cargo.toml --release --locked --bin grep
+      - name: Compare behavior and alternating performance samples
+        run: |
+          python3 prototype/.github/grep234-prototype-compare.py
+          python3 prototype/.github/grep234-stream-compare.py
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: prototype
+      - uses: actions/checkout@v4
+        with:
+          repository: MaxonT/grep
+          ref: 7aab9c24eb8c5d2e4c32ca6612d4b9a6ab523153
+          path: original
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Check boundaries and Windows behavior
+        run: |
+          cargo test --manifest-path prototype/Cargo.toml --locked checked_lines_
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --manifest-path prototype/Cargo.toml --locked invalid_utf8
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --manifest-path prototype/Cargo.toml --locked byte_locales
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          cargo test --manifest-path prototype/Cargo.toml --locked crlf_line_endings_are_stripped_on_output
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build and compare Windows CRLF behavior
+        run: |
+          cargo build --manifest-path original/Cargo.toml --release --locked --bin grep
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --manifest-path prototype/Cargo.toml --release --locked --bin grep
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python prototype/.github/grep234-stream-compare.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
