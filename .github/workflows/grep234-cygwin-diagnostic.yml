@@ -1,0 +1,33 @@
+name: grep 234 Cygwin terminal diagnostic
+on:
+  push:
+    branches: ['tmp/ci-grep234-cygwin-diagnostic-20261210']
+permissions:
+  contents: read
+jobs:
+  diagnostic:
+    runs-on: windows-latest
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v7
+      - name: Set up toolchain
+        shell: 'C:\msys64\usr\bin\bash.exe --login -eo pipefail {0}'
+        run: pacman -Sy --noconfirm --needed rust
+      - name: Compare terminal tests with serial and default concurrency
+        shell: 'C:\msys64\usr\bin\bash.exe --login -eo pipefail {0}'
+        env:
+          CHERE_INVOKING: 1
+        run: |
+          cargo test --locked --target x86_64-pc-cygwin --test test_grep --no-run
+          for mode in serial default; do
+            failed=0
+            for iteration in 1 2 3 4 5; do
+              echo "DIAGNOSTIC mode=$mode iteration=$iteration"
+              if [ "$mode" = serial ]; then
+                cargo test --locked --target x86_64-pc-cygwin --test test_grep color_on_a_terminal_needs_option_and_term_not_dumb -- --test-threads=1 || failed=$((failed+1))
+              else
+                cargo test --locked --target x86_64-pc-cygwin --test test_grep color_on_a_terminal_needs_option_and_term_not_dumb || failed=$((failed+1))
+              fi
+            done
+            echo "DIAGNOSTIC RESULT mode=$mode failed_runs=$failed total_runs=5"
+          done
