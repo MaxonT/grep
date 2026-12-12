@@ -12,7 +12,7 @@ with tempfile.TemporaryDirectory() as temp:
     directory = Path(temp)
     log = directory / 'app.log'
     with log.open('w') as output:
-        for i in range(80_000):
+        for i in range(800_000):
             if i % 10_000 == 0:
                 text = f'2024-01-15 10:30:{i % 60:02} RAREHIT worker-{i} special marker seen\n'
             elif i % 100 == 0:
@@ -21,7 +21,7 @@ with tempfile.TemporaryDirectory() as temp:
                 text = f'2024-01-15 10:30:{i % 60:02} INFO  worker-{i} request handled in {i % 1000}ms\n'
             output.write(text)
     (directory / 'data.bin').write_bytes(b'\x00\x01\x02\x03RAREHIT in binary blob' + bytes(4096))
-    assert log.read_bytes().count(bytes([10])) == 80_000
+    assert log.read_bytes().count(bytes([10])) == 800_000
     assert (directory / 'data.bin').read_bytes().startswith(bytes([0, 1, 2, 3]))
     scenarios = {
         'recursive_no_binary': ['-rI', 'RAREHIT', str(directory)],
