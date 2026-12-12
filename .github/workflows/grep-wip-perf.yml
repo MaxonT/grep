@@ -1,4 +1,4 @@
-name: grep buffered validation comparison
+name: grep base and prototype comparison
 on:
   push:
     branches: ["tmp/ci-*"]
@@ -11,19 +11,19 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          path: head
+          path: prototype
       - uses: actions/checkout@v4
         with:
           repository: uutils/grep
-          ref: 7aab9c24eb8c5d2e4c32ca6612d4b9a6ab523153
+          ref: ab2b542d9437ff205fc1980d9131406a15e904f0
           path: base
-      - name: Build PR head
+      - name: Build base
         working-directory: base
         run: cargo build --release --locked --bin grep
-      - name: Build buffered validation prototype
-        working-directory: head
+      - name: Build prototype
+        working-directory: prototype
         run: cargo build --release --locked --bin grep
-      - name: Compare on the same machine
+      - name: Compare on one runner
         env:
           LC_ALL: C.UTF-8
-        run: python3 head/.github/grep-perf-compare.py
+        run: python3 prototype/.github/grep-base-compare.py
