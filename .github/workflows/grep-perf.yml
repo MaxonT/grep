@@ -1,0 +1,34 @@
+name: grep same runner comparison
+on:
+  push:
+    branches: ["tmp/ci-*"]
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: workflow
+      - uses: actions/checkout@v4
+        with:
+          repository: uutils/grep
+          ref: ab2b542d9437ff205fc1980d9131406a15e904f0
+          path: base
+      - uses: actions/checkout@v4
+        with:
+          repository: uutils/grep
+          ref: 7aab9c24eb8c5d2e4c32ca6612d4b9a6ab523153
+          path: head
+      - name: Build base
+        working-directory: base
+        run: cargo build --release --locked --bin grep
+      - name: Build head
+        working-directory: head
+        run: cargo build --release --locked --bin grep
+      - name: Compare on the same machine
+        env:
+          LC_ALL: C.UTF-8
+        run: python3 workflow/.github/grep-perf-compare.py
