@@ -1,0 +1,29 @@
+name: grep base and prototype comparison
+on:
+  push:
+    branches: ["tmp/ci-*"]
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: prototype
+      - uses: actions/checkout@v4
+        with:
+          repository: uutils/grep
+          ref: ab2b542d9437ff205fc1980d9131406a15e904f0
+          path: base
+      - name: Build base
+        working-directory: base
+        run: cargo build --release --locked --bin grep
+      - name: Build prototype
+        working-directory: prototype
+        run: cargo build --release --locked --bin grep
+      - name: Compare on one runner
+        env:
+          LC_ALL: C.UTF-8
+        run: python3 prototype/.github/grep-base-compare.py

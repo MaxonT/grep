@@ -7,7 +7,7 @@ import tempfile
 import time
 
 root = Path(os.environ['GITHUB_WORKSPACE'])
-bins = {name: root / name / 'target/release/grep' for name in ('base', 'head')}
+bins = {'base': root / 'base/target/release/grep', 'head': root / 'prototype/target/release/grep'}
 with tempfile.TemporaryDirectory() as temp:
     directory = Path(temp)
     log = directory / 'app.log'
