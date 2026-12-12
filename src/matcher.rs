@@ -72,9 +72,21 @@ impl<'a> Matcher<'a> {
 
     /// Decide whether `line` matches and return the positions to highlight.
     pub fn match_line(&self, line: &[u8]) -> Option<Vec<(usize, usize)>> {
+        self.match_line_checked(line, false)
+    }
+
+    pub(crate) fn uses_utf8(&self) -> bool {
+        !self.byte_locale
+    }
+
+    pub(crate) fn match_line_checked(
+        &self,
+        line: &[u8],
+        valid_utf8: bool,
+    ) -> Option<Vec<(usize, usize)>> {
         let mut any_seen = false;
         let mut any_selected = false;
-        let segments = self.segments(line);
+        let segments = self.segments(line, valid_utf8);
         let positions: Vec<_> =
             MatchIter::new(&self.patterns, line, segments.as_deref(), self.byte_locale)
                 .filter(|&(start, end)| {
@@ -110,11 +122,19 @@ impl<'a> Matcher<'a> {
 
     /// Cheap match check that doesn't enumerate positions.
     pub fn is_match(&self, line: &[u8]) -> Option<Vec<(usize, usize)>> {
+        self.is_match_checked(line, false)
+    }
+
+    pub(crate) fn is_match_checked(
+        &self,
+        line: &[u8],
+        valid_utf8: bool,
+    ) -> Option<Vec<(usize, usize)>> {
         // `-w` / `-x` need positions to filter, so we fall back to `match_line`.
         let matched = if self.config.line_regexp || self.config.word_regexp {
-            self.match_line(line).is_some()
+            self.match_line_checked(line, valid_utf8).is_some()
         } else {
-            let segments = self.segments(line);
+            let segments = self.segments(line, valid_utf8);
             let raw_matched = self
                 .patterns
                 .iter()
@@ -124,8 +144,8 @@ impl<'a> Matcher<'a> {
         matched.then(Vec::new)
     }
 
-    fn segments(&self, line: &[u8]) -> Option<Vec<(usize, usize)>> {
-        if self.byte_locale {
+    fn segments(&self, line: &[u8], valid_utf8: bool) -> Option<Vec<(usize, usize)>> {
+        if self.byte_locale || valid_utf8 {
             None
         } else {
             utf8_segments(line)
