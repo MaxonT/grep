@@ -1,0 +1,74 @@
+name: grep 234 same-runner comparison
+on:
+  push:
+    branches: ['tmp/ci-grep234-same-runner']
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      CARGO_BUILD_JOBS: 2
+      LC_ALL: C.UTF-8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: uutils/grep
+          ref: ab2b542d9437ff205fc1980d9131406a15e904f0
+          path: base
+      - uses: actions/checkout@v4
+        with:
+          repository: MaxonT/grep
+          ref: 7aab9c24eb8c5d2e4c32ca6612d4b9a6ab523153
+          path: head
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build both revisions
+        run: |
+          cargo build --locked --release --manifest-path base/Cargo.toml
+          cargo build --locked --release --manifest-path head/Cargo.toml
+      - name: Compare matched workloads on one runner
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, statistics, subprocess, tempfile, time
+          root = pathlib.Path.cwd()
+          bins = {n: root / n / 'target/release/grep' for n in ('base', 'head')}
+          with tempfile.TemporaryDirectory() as tmp:
+              corpus = pathlib.Path(tmp)
+              log = corpus / 'app.log'
+              with log.open('w') as f:
+                  for i in range(80_000):
+                      if i % 10_000 == 0:
+                          line = f'2024-01-15 10:30:{i % 60:02} RAREHIT worker-{i} special marker seen\n'
+                      elif i % 100 == 0:
+                          line = f'2024-01-15 10:30:{i % 60:02} ERROR worker-{i} connection reset\n'
+                      else:
+                          line = f'2024-01-15 10:30:{i % 60:02} INFO  worker-{i} request handled in {i % 1000}ms\n'
+                      f.write(line)
+              (corpus / 'data.bin').write_bytes(b'\0\1\2\3RAREHIT in binary blob' + b'\0' * 4096)
+              cases = {
+                  'recursive_no_binary': ['-rI', 'RAREHIT', str(corpus)],
+                  'regex_no_match': ['-q', '-E', 'NON[0-9]EXISTENT_TOKEN', str(log)],
+                  'context': ['-C', '3', 'RAREHIT', str(log)],
+                  'only_matching': ['-o', 'RAREHIT', str(log)],
+                  'filename_lineno_color': ['-Hn', '--color=always', 'RAREHIT', str(log)],
+              }
+              print('base=ab2b542d9437ff205fc1980d9131406a15e904f0 head=7aab9c24eb8c5d2e4c32ca6612d4b9a6ab523153', flush=True)
+              print('CLI wall time, 2 warmups and 12 alternating paired runs; output and status compared', flush=True)
+              for name, args in cases.items():
+                  timings = {'base': [], 'head': []}
+                  for i in range(14):
+                      outputs = {}
+                      for rev in (('base', 'head') if i % 2 == 0 else ('head', 'base')):
+                          start = time.perf_counter_ns()
+                          p = subprocess.run([str(bins[rev]), *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
+                          elapsed = (time.perf_counter_ns() - start) / 1e6
+                          outputs[rev] = (p.returncode, p.stdout, p.stderr)
+                          if i >= 2:
+                              timings[rev].append(elapsed)
+                      if outputs['base'] != outputs['head']:
+                          raise RuntimeError(f'{name}: output or exit status differs')
+                  b, h = statistics.median(timings['base']), statistics.median(timings['head'])
+                  print(f'{name}: base={b:.3f}ms head={h:.3f}ms change={(h / b - 1) * 100:+.2f}%', flush=True)
+                  print(f'  base samples={timings["base"]} head samples={timings["head"]}', flush=True)
+          PY
