@@ -1,0 +1,95 @@
+name: Compare grep 234 Unicode performance
+on:
+  push:
+    branches: [tmp/ci-grep-234-unicode-20261213]
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: uutils/grep
+          ref: ab2b542d9437ff205fc1980d9131406a15e904f0
+          path: base
+      - uses: actions/checkout@v4
+        with:
+          repository: MaxonT/grep
+          ref: 7aab9c24eb8c5d2e4c32ca6612d4b9a6ab523153
+          path: head
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build base
+        run: cargo build --release --locked --bin grep --manifest-path base/Cargo.toml
+      - name: Build head
+        run: cargo build --release --locked --bin grep --manifest-path head/Cargo.toml
+      - name: Build ASCII fast path variant
+        run: |
+          cp head/target/release/grep head/target/release/grep-pr
+          python3 - <<'PYCODE'
+          from pathlib import Path
+          p = Path('head/src/matcher.rs')
+          source = p.read_text()
+          old = '        if self.byte_locale {\n            None\n        } else {\n            utf8_segments(line)\n        }'
+          new = '        if self.byte_locale || line.is_ascii() {\n            None\n        } else {\n            utf8_segments(line)\n        }'
+          assert source.count(old) == 1
+          p.write_text(source.replace(old, new))
+          PYCODE
+          cargo build --release --locked --bin grep --manifest-path head/Cargo.toml
+      - name: Correctness tests
+        run: cargo test --locked --manifest-path head/Cargo.toml --test test_grep
+      - name: Compare on this runner
+        env:
+          LC_ALL: C.UTF-8
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, platform, statistics, subprocess, time
+          root = pathlib.Path.cwd()
+          print('platform:', platform.platform(), flush=True)
+          for version in ('base', 'head'):
+              sha = subprocess.check_output(['git', '-C', version, 'rev-parse', 'HEAD'], text=True).strip()
+              print(version, 'sha:', sha, flush=True)
+          directory = root / 'benchmark-data'
+          directory.mkdir()
+          logfile = directory / 'app.log'
+          with logfile.open('w') as out:
+              for i in range(80_000):
+                  timestamp = f'2024-01-15 10:30:{i % 60:02d}'
+                  if i % 10_000 == 0:
+                      out.write(f'{timestamp} RAREHIT worker-{i} special marker seen\n')
+                  elif i % 100 == 0:
+                      out.write(f'{timestamp} ERROR worker-{i} connection reset\n')
+                  else:
+                      out.write(f'{timestamp} INFO  worker-{i} café 東京 request handled in {i % 1000}ms\n')
+          (directory / 'data.bin').write_bytes(bytes([0, 1, 2, 3]) + b'RAREHIT in binary blob' + bytes(4096))
+          cases = {
+              'recursive_no_binary': (['-rI', 'RAREHIT', str(directory)], 0),
+              'regex_no_match': (['-q', '-E', 'NON[0-9]EXISTENT_TOKEN', str(logfile)], 1),
+              'context': (['-C', '3', 'RAREHIT', str(logfile)], 0),
+              'only_matching': (['-o', 'RAREHIT', str(logfile)], 0),
+              'filename_lineno_color': (['-Hn', '--color=always', 'RAREHIT', str(logfile)], 0),
+          }
+          executables = {'base': root / 'base/target/release/grep', 'head': root / 'head/target/release/grep-pr', 'ascii_fast': root / 'head/target/release/grep'}
+          def measure(version, args, expected):
+              start = time.perf_counter_ns()
+              result = subprocess.run([str(executables[version]), *args], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+              elapsed = (time.perf_counter_ns() - start) / 1e6
+              if result.returncode != expected:
+                  raise RuntimeError(f'{version}: exit {result.returncode}, expected {expected}: {result.stderr.decode(errors="replace")}')
+              return elapsed
+          for name, (args, expected) in cases.items():
+              for version in ('base', 'head', 'ascii_fast'):
+                  measure(version, args, expected)
+              timings = {'base': [], 'head': [], 'ascii_fast': []}
+              for repeat in range(16):
+                  for version in (('base', 'head', 'ascii_fast') if repeat % 2 == 0 else ('ascii_fast', 'head', 'base')):
+                      timings[version].append(measure(version, args, expected))
+              base = statistics.median(timings['base'])
+              head = statistics.median(timings['head'])
+              ascii_fast = statistics.median(timings['ascii_fast'])
+              print(f'{name}: base median={base:.3f}ms head median={head:.3f}ms delta={(head/base-1)*100:+.2f}%', flush=True)
+              print(f'  ascii_fast median={ascii_fast:.3f}ms delta vs base={(ascii_fast/base-1)*100:+.2f}%', flush=True)
+              print('  base samples ms:', ','.join(f'{x:.3f}' for x in timings['base']), flush=True)
+              print('  head samples ms:', ','.join(f'{x:.3f}' for x in timings['head']), flush=True)
+          PY
