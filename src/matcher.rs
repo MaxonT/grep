@@ -125,7 +125,7 @@ impl<'a> Matcher<'a> {
     }
 
     fn segments(&self, line: &[u8]) -> Option<Vec<(usize, usize)>> {
-        if self.byte_locale {
+        if self.byte_locale || line.is_ascii() {
             None
         } else {
             utf8_segments(line)
