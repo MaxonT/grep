@@ -1,0 +1,48 @@
+name: grep 234 isolated benchmark comparison
+on:
+  push:
+    branches: ['tmp/ci-grep234-isolated-benchmark']
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      CARGO_BUILD_JOBS: 2
+      LC_ALL: C.UTF-8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: uutils/grep
+          ref: ab2b542d9437ff205fc1980d9131406a15e904f0
+          path: base
+      - uses: actions/checkout@v4
+        with:
+          repository: MaxonT/grep
+          ref: 7aab9c24eb8c5d2e4c32ca6612d4b9a6ab523153
+          path: head
+      - uses: actions/checkout@v4
+        with:
+          repository: MaxonT/grep
+          ref: 7f7c78b9d5313a9aebf3f5b02fb89dbf829eb45e
+          path: experiment
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Verify collection and benchmark each isolated build
+        shell: bash
+        run: |
+          set -euo pipefail
+          for rev in base head experiment; do
+            echo "=== $rev revision $(git -C "$rev" rev-parse HEAD) ==="
+            export CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target-$rev"
+            (cd "$rev" && timeout 500 cargo bench --locked --bench grep_bench -- --list > "$RUNNER_TEMP/$rev-list.log" 2>&1)
+            grep -E '(^scan/|^usage/|^invalid_utf8/)' "$RUNNER_TEMP/$rev-list.log"
+            if [ "$rev" = base ]; then
+              if grep -q 'invalid_utf8/only_matching_many_runs' "$RUNNER_TEMP/$rev-list.log"; then exit 1; fi
+            else
+              grep -q 'invalid_utf8/only_matching_many_runs' "$RUNNER_TEMP/$rev-list.log"
+              grep -q 'invalid_utf8/dot_many_runs' "$RUNNER_TEMP/$rev-list.log"
+            fi
+            (cd "$rev" && timeout 300 cargo bench --locked --bench grep_bench -- usage --sample-size 10 --warm-up-time 1 --measurement-time 2 --noplot > "$RUNNER_TEMP/$rev-benchmark.log" 2>&1)
+            grep -E '(^usage/|time:)' "$RUNNER_TEMP/$rev-benchmark.log"
+          done
