@@ -1,0 +1,43 @@
+name: grep 234 repository benchmark comparison
+on:
+  push:
+    branches: ['tmp/ci-grep234-repo-benchmark']
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      CARGO_BUILD_JOBS: 2
+      LC_ALL: C.UTF-8
+      CARGO_TARGET_DIR: ${{ github.workspace }}/cargo-target
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: uutils/grep
+          ref: ab2b542d9437ff205fc1980d9131406a15e904f0
+          path: base
+      - uses: actions/checkout@v4
+        with:
+          repository: MaxonT/grep
+          ref: 7aab9c24eb8c5d2e4c32ca6612d4b9a6ab523153
+          path: head
+      - uses: actions/checkout@v4
+        with:
+          repository: MaxonT/grep
+          ref: 7f7c78b9d5313a9aebf3f5b02fb89dbf829eb45e
+          path: experiment
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run repository benchmarks for each revision
+        shell: bash
+        run: |
+          set -euo pipefail
+          for rev in base head experiment; do
+            echo "=== $rev revision $(git -C "$rev" rev-parse HEAD) ==="
+            (cd "$rev" && timeout 600 cargo bench --locked --bench grep_bench -- --sample-size 10 --warm-up-time 1 --measurement-time 2 --noplot > "$RUNNER_TEMP/$rev-benchmark.log" 2>&1) || {
+              tail -100 "$RUNNER_TEMP/$rev-benchmark.log"
+              exit 1
+            }
+            grep -E '(^scan/|^usage/|^invalid_utf8/|time:|thrpt:)' "$RUNNER_TEMP/$rev-benchmark.log" | tail -100
+          done
