@@ -1,0 +1,25 @@
+name: grep review Cygwin
+on:
+  push:
+    branches: ['tmp/ci-grep-234-base-cygwin']
+permissions:
+  contents: read
+jobs:
+  cygwin:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+      - name: Check base
+        shell: bash
+        run: test "$(git rev-parse HEAD^)" = 3d3f48d9d33f93090945a5f41be69d698a2d2650
+      - name: Setup toolchain
+        shell: 'C:\msys64\usr\bin\bash.exe --login -eo pipefail {0}'
+        run: pacman -Sy --noconfirm --needed rust
+      - name: Test
+        shell: 'C:\msys64\usr\bin\bash.exe --login -eo pipefail {0}'
+        env:
+          CHERE_INVOKING: 1
+        run: cargo test --target x86_64-pc-cygwin
