@@ -1,0 +1,21 @@
+name: grep-cygwin-serial
+on:
+  push:
+    branches:
+      - "tmp/ci-grep-234-serial-*"
+permissions:
+  contents: read
+jobs:
+  cygwin:
+    runs-on: windows-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v7
+      - name: setup toolchain
+        shell: "C:\\msys64\\usr\\bin\\bash.exe --login -eo pipefail {0}"
+        run: pacman -Sy --noconfirm --needed rust
+      - name: serial terminal tests
+        shell: "C:\\msys64\\usr\\bin\\bash.exe --login -eo pipefail {0}"
+        env:
+          CHERE_INVOKING: 1
+        run: timeout 180s cargo test --target x86_64-pc-cygwin color_on_a_terminal_needs_option_and_term_not_dumb -- --nocapture --test-threads=1
