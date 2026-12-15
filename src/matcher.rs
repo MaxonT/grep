@@ -7,15 +7,35 @@ use crate::{Config, RegexMode};
 use memchr::memmem;
 use onig::{RegexOptions, Region, SearchOptions, Syntax, SyntaxBehavior, SyntaxOperator};
 use onig_sys::{
-    ONIGERR_EMPTY_RANGE_IN_CHAR_CLASS, OnigEncCtype_ONIGENC_CTYPE_WORD, OnigEncoding,
+    ONIGERR_EMPTY_RANGE_IN_CHAR_CLASS, ONIGERR_MATCH_STACK_LIMIT_OVER,
+    ONIGERR_RETRY_LIMIT_IN_MATCH_OVER, OnigEncCtype_ONIGENC_CTYPE_WORD, OnigEncoding,
     OnigEncodingASCII, OnigEncodingUTF8,
 };
+use std::io;
 use std::ptr::{null, null_mut};
 use std::sync::Mutex;
 use uucore::error::{UResult, USimpleError};
 use uucore::show_warning;
 
 static ONIG_NEW_MUTEX: Mutex<()> = Mutex::new(());
+
+#[derive(Debug, PartialEq, Eq)]
+enum MatchError {
+    RetryLimit,
+    Other(String),
+}
+
+fn match_error_message(err: MatchError, mode: RegexMode) -> String {
+    let pcre = if mode == RegexMode::Perl {
+        "PCRE's "
+    } else {
+        ""
+    };
+    match err {
+        MatchError::RetryLimit => format!("exceeded {pcre}backtracking limit"),
+        MatchError::Other(message) => message,
+    }
+}
 
 pub struct Matcher<'a> {
     config: &'a Config<'a>,
@@ -70,28 +90,34 @@ impl<'a> Matcher<'a> {
         self.literal_searchers.as_deref()
     }
 
+    fn to_io_error(&self, err: MatchError) -> io::Error {
+        io::Error::other(match_error_message(err, self.config.regex_mode))
+    }
+
     /// Decide whether `line` matches and return the positions to highlight.
-    pub fn match_line(&self, line: &[u8]) -> Option<Vec<(usize, usize)>> {
+    pub fn match_line(&self, line: &[u8]) -> io::Result<Option<Vec<(usize, usize)>>> {
         let mut any_seen = false;
         let mut any_selected = false;
         let segments = self.segments(line);
-        let positions: Vec<_> =
-            MatchIter::new(&self.patterns, line, segments.as_deref(), self.byte_locale)
-                .filter(|&(start, end)| {
-                    any_seen = true;
-                    // Drop matches that don't span the whole line if `-x` was requested.
-                    if self.config.line_regexp && !(start == 0 && end == line.len()) {
-                        return false;
-                    }
-                    // Drop matches that aren't word matches if `-w` was requested.
-                    if self.config.word_regexp && !self.is_word_match(line, start, end) {
-                        return false;
-                    }
-                    any_selected = true;
-                    // Drop zero-length matches from the output.
-                    start != end
-                })
-                .collect();
+        let mut positions = Vec::new();
+        let mut iter = MatchIter::new(&self.patterns, line, segments.as_deref(), self.byte_locale)
+            .map_err(|e| self.to_io_error(e))?;
+        while let Some((start, end)) = iter.next_match().map_err(|e| self.to_io_error(e))? {
+            any_seen = true;
+            // Drop matches that don't span the whole line if `-x` was requested.
+            if self.config.line_regexp && !(start == 0 && end == line.len()) {
+                continue;
+            }
+            // Drop matches that aren't word matches if `-w` was requested.
+            if self.config.word_regexp && !self.is_word_match(line, start, end) {
+                continue;
+            }
+            any_selected = true;
+            // Drop zero-length matches from the output.
+            if start != end {
+                positions.push((start, end));
+            }
+        }
 
         let raw_matched = if self.config.line_regexp || self.config.word_regexp {
             // -w / -x are authoritative once matches are filtered. Zero-length
@@ -102,26 +128,28 @@ impl<'a> Matcher<'a> {
         };
 
         if raw_matched != self.config.invert_match {
-            Some(positions)
+            Ok(Some(positions))
         } else {
-            None
+            Ok(None)
         }
     }
 
     /// Cheap match check that doesn't enumerate positions.
-    pub fn is_match(&self, line: &[u8]) -> Option<Vec<(usize, usize)>> {
+    pub fn is_match(&self, line: &[u8]) -> io::Result<Option<Vec<(usize, usize)>>> {
         // `-w` / `-x` need positions to filter, so we fall back to `match_line`.
-        let matched = if self.config.line_regexp || self.config.word_regexp {
-            self.match_line(line).is_some()
+        if self.config.line_regexp || self.config.word_regexp {
+            self.match_line(line)
         } else {
             let segments = self.segments(line);
-            let raw_matched = self
-                .patterns
-                .iter()
-                .any(|p| p.is_match(line, segments.as_deref()));
-            raw_matched != self.config.invert_match
-        };
-        matched.then(Vec::new)
+            for p in &self.patterns {
+                if p.is_match(line, segments.as_deref())
+                    .map_err(|e| self.to_io_error(e))?
+                {
+                    return Ok((!self.config.invert_match).then(Vec::new));
+                }
+            }
+            Ok(self.config.invert_match.then(Vec::new))
+        }
     }
 
     fn segments(&self, line: &[u8]) -> Option<Vec<(usize, usize)>> {
@@ -185,38 +213,33 @@ impl<'a> MatchIter<'a> {
         line: &'a [u8],
         segments: Option<&'a [(usize, usize)]>,
         byte_locale: bool,
-    ) -> Self {
-        Self {
-            cursors: patterns
-                .iter()
-                .map(|pattern| {
-                    let mut c = Cursor {
-                        pattern,
-                        line,
-                        segments,
-                        byte_locale,
-                        offset: 0,
-                        segment: 0,
-                        pending: None,
-                    };
-                    c.refill();
-                    c
-                })
-                .collect(),
-            last_end: 0,
+    ) -> Result<Self, MatchError> {
+        let mut cursors = Vec::with_capacity(patterns.len());
+        for pattern in patterns {
+            let mut c = Cursor {
+                pattern,
+                line,
+                segments,
+                byte_locale,
+                offset: 0,
+                segment: 0,
+                pending: None,
+            };
+            c.refill()?;
+            cursors.push(c);
         }
+        Ok(Self {
+            cursors,
+            last_end: 0,
+        })
     }
-}
 
-impl<'a> Iterator for MatchIter<'a> {
-    type Item = (usize, usize);
-
-    fn next(&mut self) -> Option<Self::Item> {
+    fn next_match(&mut self) -> Result<Option<(usize, usize)>, MatchError> {
         // Discard stale pendings that fall before the last emit.
         for cursor in &mut self.cursors {
             if matches!(cursor.pending, Some((s, _)) if s < self.last_end) {
                 cursor.offset = self.last_end;
-                cursor.refill();
+                cursor.refill()?;
             }
         }
 
@@ -229,12 +252,16 @@ impl<'a> Iterator for MatchIter<'a> {
             .enumerate()
             .filter_map(|(i, c)| c.pending.map(|p| (i, p)))
             .min_by_key(|&(_, (s, e))| (s, std::cmp::Reverse(e)))
-            .map(|(i, _)| i)?;
+            .map(|(i, _)| i);
+
+        let Some(best_idx) = best_idx else {
+            return Ok(None);
+        };
 
         let (start, end) = self.cursors[best_idx].pending.unwrap();
-        self.cursors[best_idx].refill();
+        self.cursors[best_idx].refill()?;
         self.last_end = end;
-        Some((start, end))
+        Ok(Some((start, end)))
     }
 }
 
@@ -255,21 +282,24 @@ struct Cursor<'a> {
 }
 
 impl Cursor<'_> {
-    fn refill(&mut self) {
+    fn refill(&mut self) -> Result<(), MatchError> {
         if self.offset > self.line.len() {
             self.pending = None;
-            return;
+            return Ok(());
         }
-        let Some((start, leftmost_end)) =
-            self.pattern
-                .search_leftmost(self.line, self.segments, self.offset, &mut self.segment)
+        let Some((start, leftmost_end)) = self.pattern.search_leftmost(
+            self.line,
+            self.segments,
+            self.offset,
+            &mut self.segment,
+        )?
         else {
             self.pending = None;
-            return;
+            return Ok(());
         };
         let end = self
             .pattern
-            .longest_end_at(self.line, self.segments, start, self.segment)
+            .longest_end_at(self.line, self.segments, start, self.segment)?
             .unwrap_or(leftmost_end);
         // Advance the next search past the match we just found.
         // Zero-length matches advance past one character to avoid spinning
@@ -282,6 +312,7 @@ impl Cursor<'_> {
             start + utf8_char_step(self.line, start)
         };
         self.pending = Some((start, end));
+        Ok(())
     }
 }
 
@@ -470,17 +501,17 @@ impl CompiledPattern {
         segments: Option<&[(usize, usize)]>,
         offset: usize,
         first: &mut usize,
-    ) -> Option<(usize, usize)> {
+    ) -> Result<Option<(usize, usize)>, MatchError> {
         let Some(segments) = segments else {
             // Whole line is one valid run: the plain search, no segment work.
             let mut region = Region::new();
-            self.leftmost.search(
+            let found = self.leftmost.search(
                 line,
                 offset,
                 Some(&mut region),
                 SearchOptions::SEARCH_OPTION_NONE,
             )?;
-            return region.pos(0);
+            return Ok(found.and(region.pos(0)));
         };
         for (index, &(seg_start, seg_end)) in segments.iter().enumerate().skip(*first) {
             if seg_end < offset {
@@ -494,15 +525,15 @@ impl CompiledPattern {
                 offset.max(seg_start) - seg_start,
                 Some(&mut region),
                 segment_options(line, seg_start, seg_end),
-            );
+            )?;
             if found.is_some() {
                 *first = index;
-                return region
+                return Ok(region
                     .pos(0)
-                    .map(|(start, end)| (start + seg_start, end + seg_start));
+                    .map(|(start, end)| (start + seg_start, end + seg_start)));
             }
         }
-        None
+        Ok(None)
     }
 
     /// Given a known leftmost start `start`, return the longest extent
@@ -513,7 +544,7 @@ impl CompiledPattern {
         segments: Option<&[(usize, usize)]>,
         start: usize,
         first: usize,
-    ) -> Option<usize> {
+    ) -> Result<Option<usize>, MatchError> {
         let Some(segments) = segments else {
             let mut region = Region::new();
             self.longest_anchored.match_at(
@@ -521,11 +552,13 @@ impl CompiledPattern {
                 start,
                 Some(&mut region),
                 SearchOptions::SEARCH_OPTION_NONE,
-            );
-            return region.pos(0).map(|(_, end)| end);
+            )?;
+            return Ok(region.pos(0).map(|(_, end)| end));
         };
         // `search_leftmost` leaves `first` at the matching segment.
-        let &(seg_start, seg_end) = segments.get(first)?;
+        let Some(&(seg_start, seg_end)) = segments.get(first) else {
+            return Ok(None);
+        };
         let segment = &line[seg_start..seg_end];
         let mut region = Region::new();
         self.longest_anchored.match_at(
@@ -533,28 +566,37 @@ impl CompiledPattern {
             start - seg_start,
             Some(&mut region),
             segment_options(line, seg_start, seg_end),
-        );
-        region.pos(0).map(|(_, end)| end + seg_start)
+        )?;
+        Ok(region.pos(0).map(|(_, end)| end + seg_start))
     }
 
     /// True if any match exists in `line` (including zero-length).
-    fn is_match(&self, line: &[u8], segments: Option<&[(usize, usize)]>) -> bool {
+    fn is_match(
+        &self,
+        line: &[u8],
+        segments: Option<&[(usize, usize)]>,
+    ) -> Result<bool, MatchError> {
         let Some(segments) = segments else {
-            return self
+            return Ok(self
                 .leftmost
-                .search(line, 0, None, SearchOptions::SEARCH_OPTION_NONE)
-                .is_some();
+                .search(line, 0, None, SearchOptions::SEARCH_OPTION_NONE)?
+                .is_some());
         };
-        segments.iter().any(|&(seg_start, seg_end)| {
-            self.leftmost
+        for &(seg_start, seg_end) in segments {
+            if self
+                .leftmost
                 .search(
                     &line[seg_start..seg_end],
                     0,
                     None,
                     segment_options(line, seg_start, seg_end),
-                )
+                )?
                 .is_some()
-        })
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 }
 
@@ -657,7 +699,7 @@ impl OnigRegex {
         offset: usize,
         region: Option<&mut Region>,
         options: SearchOptions,
-    ) -> Option<usize> {
+    ) -> Result<Option<usize>, MatchError> {
         debug_assert!(offset <= line.len());
         // SAFETY: `offset` is bounded by `line.len()`, all byte pointers are
         // derived from `line`, and `region_ptr` preserves `onig::Region`'s
@@ -684,7 +726,7 @@ impl OnigRegex {
         offset: usize,
         region: Option<&mut Region>,
         options: SearchOptions,
-    ) -> Option<usize> {
+    ) -> Result<Option<usize>, MatchError> {
         debug_assert!(offset <= line.len());
         // SAFETY: `offset` is bounded by `line.len()`, all byte pointers are
         // derived from `line`, and `region_ptr` preserves `onig::Region`'s
@@ -732,16 +774,17 @@ fn region_ptr(region: Option<&mut Region>) -> *mut onig_sys::OnigRegion {
     })
 }
 
-fn onig_match_result(result: i32) -> Option<usize> {
+fn onig_match_result(result: i32) -> Result<Option<usize>, MatchError> {
     if result >= 0 {
-        Some(result as usize)
+        Ok(Some(result as usize))
     } else if result == onig_sys::ONIG_MISMATCH {
-        None
+        Ok(None)
+    } else if result == ONIGERR_RETRY_LIMIT_IN_MATCH_OVER
+        || result == ONIGERR_MATCH_STACK_LIMIT_OVER
+    {
+        Err(MatchError::RetryLimit)
     } else {
-        panic!(
-            "Onig: Regex match error: {}",
-            onig_error_message(result, null())
-        );
+        Err(MatchError::Other(onig_error_message(result, null())))
     }
 }
 
@@ -967,7 +1010,10 @@ fn bracket_end(pattern: &[u8], start: usize, mode: RegexMode) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::{has_confusing_bracket, plain_literal, utf8_char_step};
+    use super::{
+        MatchError, has_confusing_bracket, match_error_message, onig_match_result, plain_literal,
+        utf8_char_step,
+    };
     use crate::RegexMode;
 
     #[test]
@@ -1089,5 +1135,18 @@ mod tests {
         ] {
             assert!(!has_confusing_bracket(p.as_bytes()), "pattern {p:?}");
         }
+    }
+
+    #[test]
+    fn unexpected_onig_match_error_is_returned_not_a_panic() {
+        assert_eq!(onig_match_result(5), Ok(Some(5)));
+        assert_eq!(onig_match_result(onig_sys::ONIG_MISMATCH), Ok(None));
+        let err = onig_match_result(onig_sys::ONIGERR_MEMORY).unwrap_err();
+        assert!(matches!(err, MatchError::Other(_)));
+        assert!(!match_error_message(err, RegexMode::Basic).is_empty());
+        assert_eq!(
+            match_error_message(MatchError::RetryLimit, RegexMode::Perl),
+            "exceeded PCRE's backtracking limit"
+        );
     }
 }
