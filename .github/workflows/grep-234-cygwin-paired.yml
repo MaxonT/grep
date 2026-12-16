@@ -1,0 +1,44 @@
+name: grep-234-cygwin-paired
+on:
+  push:
+    branches:
+      - 'tmp/ci-grep-234-cygwin-paired-v2-20261216'
+permissions:
+  contents: read
+jobs:
+  cygwin-paired:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - name: setup toolchain
+        shell: 'C:\msys64\usr\bin\bash.exe --login -eo pipefail {0}'
+        run: pacman -Sy --noconfirm --needed rust
+      - name: Compare repeated full suites on base and local merge
+        shell: 'C:\msys64\usr\bin\bash.exe --login -eo pipefail {0}'
+        env:
+          CHERE_INVOKING: 1
+        run: |
+          "/c/Program Files/Git/cmd/git.exe" apply --check .github/grep-234-comparison.patch
+          timeout 300s cargo test --target x86_64-pc-cygwin --no-run
+          for pair in 1 2 3; do
+            for version in base merge; do
+              if [ "$version" = merge ]; then
+                "/c/Program Files/Git/cmd/git.exe" apply .github/grep-234-comparison.patch
+              fi
+              printf '\nPAIR %s %s\n' "$pair" "$version"
+              if timeout 90s cargo test --target x86_64-pc-cygwin > "test-${pair}-${version}.log" 2>&1; then
+                status=0
+              else
+                status=$?
+              fi
+              printf 'EXIT %s\n' "$status"
+              grep -E 'test result:|\.\.\. FAILED|^error: test failed' "test-${pair}-${version}.log" || true
+              if [ "$status" -eq 124 ]; then
+                echo 'Test timed out; outcome is inconclusive.'
+              fi
+              if [ "$version" = merge ]; then
+                "/c/Program Files/Git/cmd/git.exe" apply --reverse .github/grep-234-comparison.patch
+              fi
+            done
+          done
