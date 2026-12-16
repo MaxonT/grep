@@ -1,0 +1,36 @@
+name: grep-234-perf-paired
+on:
+  push:
+    branches:
+      - 'tmp/ci-grep-234-perf-paired-20261216'
+permissions:
+  contents: read
+jobs:
+  paired:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install stable Rust
+        uses: dtolnay/rust-toolchain@stable
+      - name: Build base and patched variants
+        run: |
+          set -eu
+          git apply --check .github/grep-234-comparison.patch
+          cargo build --locked --release -j 2 --bin grep
+          cp target/release/grep /tmp/grep-base
+          git apply .github/grep-234-comparison.patch
+          cargo build --locked --release -j 2 --bin grep
+          cp target/release/grep /tmp/grep-merge
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('src/matcher.rs')
+          src = p.read_text()
+          before = '        if self.byte_locale {\n            None\n        } else {\n            utf8_segments(line)\n        }'
+          assert src.count(before) == 1
+          p.write_text(src.replace(before, '        None // diagnostic only: unsafe on invalid UTF-8', 1))
+          PY
+          cargo build --locked --release -j 2 --bin grep
+          cp target/release/grep /tmp/grep-no-validation
+      - name: Compare controlled corpus
+        run: python3 .github/grep-234-perf-paired.py
