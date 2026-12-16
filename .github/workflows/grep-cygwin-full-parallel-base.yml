@@ -1,0 +1,21 @@
+name: grep-cygwin-full-parallel-base
+on:
+  push:
+    branches:
+      - 'tmp/ci-grep-234-full-parallel-base-20261216'
+permissions:
+  contents: read
+jobs:
+  cygwin:
+    runs-on: windows-latest
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v7
+      - name: setup toolchain
+        shell: 'C:\msys64\usr\bin\bash.exe --login -eo pipefail {0}'
+        run: pacman -Sy --noconfirm --needed rust
+      - name: full parallel test suite
+        shell: 'C:\msys64\usr\bin\bash.exe --login -eo pipefail {0}'
+        env:
+          CHERE_INVOKING: 1
+        run: timeout 720s cargo test --target x86_64-pc-cygwin
