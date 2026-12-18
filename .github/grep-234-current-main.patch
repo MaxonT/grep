@@ -1,0 +1,441 @@
+diff --git a/benches/grep_bench.rs b/benches/grep_bench.rs
+index 2f1792a..d30f5d9 100644
+--- a/benches/grep_bench.rs
++++ b/benches/grep_bench.rs
+@@ -121,6 +121,24 @@ fn bench_e2e(c: &mut Criterion) {
+         group.finish();
+     }
+ 
++    // Invalid UTF-8 is matched run by run. A line with many invalid bytes must
++    // stay linear in its length.
++    {
++        let invalid = dir.join("invalid.bin");
++        let mut data = b"a\xff".repeat(50_000);
++        data.push(b'\n');
++        std::fs::write(&invalid, data).unwrap();
++        let invalid = invalid.to_str().unwrap();
++        let mut group = c.benchmark_group("invalid_utf8");
++        group.bench_function("only_matching_many_runs", |b| {
++            b.iter(|| run(black_box(&["-a", "-o", "a", invalid])))
++        });
++        group.bench_function("dot_many_runs", |b| {
++            b.iter(|| run(black_box(&["-a", "-c", "-E", "a.", invalid])))
++        });
++        group.finish();
++    }
++
+     let _ = std::fs::remove_dir_all(Path::new(dir_str));
+ }
+ 
+diff --git a/src/matcher.rs b/src/matcher.rs
+index b574939..d860265 100644
+--- a/src/matcher.rs
++++ b/src/matcher.rs
+@@ -98,8 +98,9 @@ impl<'a> Matcher<'a> {
+     pub fn match_line(&self, line: &[u8]) -> io::Result<Option<Vec<(usize, usize)>>> {
+         let mut any_seen = false;
+         let mut any_selected = false;
++        let segments = self.segments(line);
+         let mut positions = Vec::new();
+-        let mut iter = MatchIter::new(&self.patterns, line, self.byte_locale)
++        let mut iter = MatchIter::new(&self.patterns, line, segments.as_deref(), self.byte_locale)
+             .map_err(|e| self.to_io_error(e))?;
+         while let Some((start, end)) = iter.next_match().map_err(|e| self.to_io_error(e))? {
+             any_seen = true;
+@@ -139,8 +140,11 @@ impl<'a> Matcher<'a> {
+         if self.config.line_regexp || self.config.word_regexp {
+             self.match_line(line)
+         } else {
++            let segments = self.segments(line);
+             for p in &self.patterns {
+-                if p.is_match(line).map_err(|e| self.to_io_error(e))? {
++                if p.is_match(line, segments.as_deref())
++                    .map_err(|e| self.to_io_error(e))?
++                {
+                     return Ok((!self.config.invert_match).then(Vec::new));
+                 }
+             }
+@@ -148,6 +152,14 @@ impl<'a> Matcher<'a> {
+         }
+     }
+ 
++    fn segments(&self, line: &[u8]) -> Option<Vec<(usize, usize)>> {
++        if self.byte_locale {
++            None
++        } else {
++            utf8_segments(line)
++        }
++    }
++
+     /// Word-boundary check `-w`.
+     /// NOTE that `-w` does not check both sides, unlike `\b` in a regex.
+     /// Start/End-of-line count as non-words.
+@@ -199,6 +211,7 @@ impl<'a> MatchIter<'a> {
+     fn new(
+         patterns: &'a [CompiledPattern],
+         line: &'a [u8],
++        segments: Option<&'a [(usize, usize)]>,
+         byte_locale: bool,
+     ) -> Result<Self, MatchError> {
+         let mut cursors = Vec::with_capacity(patterns.len());
+@@ -206,8 +219,10 @@ impl<'a> MatchIter<'a> {
+             let mut c = Cursor {
+                 pattern,
+                 line,
++                segments,
+                 byte_locale,
+                 offset: 0,
++                segment: 0,
+                 pending: None,
+             };
+             c.refill()?;
+@@ -253,9 +268,14 @@ impl<'a> MatchIter<'a> {
+ struct Cursor<'a> {
+     pattern: &'a CompiledPattern,
+     line: &'a [u8],
++    /// Valid-UTF-8 runs of `line`, `None` when the whole line is valid.
++    segments: Option<&'a [(usize, usize)]>,
+     byte_locale: bool,
+     /// Where the next `search_leftmost` call should start.
+     offset: usize,
++    /// Index of the first segment that can still hold a match; offsets only
++    /// grow, so earlier segments are never revisited.
++    segment: usize,
+     /// Pre-fetched next match for this pattern.
+     /// `None` once the pattern is exhausted.
+     pending: Option<(usize, usize)>,
+@@ -267,14 +287,19 @@ impl Cursor<'_> {
+             self.pending = None;
+             return Ok(());
+         }
+-        let Some((start, leftmost_end)) = self.pattern.search_leftmost(self.line, self.offset)?
++        let Some((start, leftmost_end)) = self.pattern.search_leftmost(
++            self.line,
++            self.segments,
++            self.offset,
++            &mut self.segment,
++        )?
+         else {
+             self.pending = None;
+             return Ok(());
+         };
+         let end = self
+             .pattern
+-            .longest_end_at(self.line, start)?
++            .longest_end_at(self.line, self.segments, start, self.segment)?
+             .unwrap_or(leftmost_end);
+         // Advance the next search past the match we just found.
+         // Zero-length matches advance past one character to avoid spinning
+@@ -473,26 +498,139 @@ impl CompiledPattern {
+     fn search_leftmost(
+         &self,
+         line: &[u8],
++        segments: Option<&[(usize, usize)]>,
+         offset: usize,
++        first: &mut usize,
+     ) -> Result<Option<(usize, usize)>, MatchError> {
+-        let mut region = Region::new();
+-        let res = self.leftmost.search(line, offset, Some(&mut region))?;
+-        Ok(res.and(region.pos(0)))
++        let Some(segments) = segments else {
++            // Whole line is one valid run: the plain search, no segment work.
++            let mut region = Region::new();
++            let found = self.leftmost.search(
++                line,
++                offset,
++                Some(&mut region),
++                SearchOptions::SEARCH_OPTION_NONE,
++            )?;
++            return Ok(found.and(region.pos(0)));
++        };
++        for (index, &(seg_start, seg_end)) in segments.iter().enumerate().skip(*first) {
++            if seg_end < offset {
++                *first = index + 1;
++                continue;
++            }
++            let segment = &line[seg_start..seg_end];
++            let mut region = Region::new();
++            let found = self.leftmost.search(
++                segment,
++                offset.max(seg_start) - seg_start,
++                Some(&mut region),
++                segment_options(line, seg_start, seg_end),
++            )?;
++            if found.is_some() {
++                *first = index;
++                return Ok(region
++                    .pos(0)
++                    .map(|(start, end)| (start + seg_start, end + seg_start)));
++            }
++        }
++        Ok(None)
+     }
+ 
+     /// Given a known leftmost start `start`, return the longest extent
+     /// of a match anchored exactly there = POSIX leftmost-longest end.
+-    fn longest_end_at(&self, line: &[u8], start: usize) -> Result<Option<usize>, MatchError> {
++    fn longest_end_at(
++        &self,
++        line: &[u8],
++        segments: Option<&[(usize, usize)]>,
++        start: usize,
++        first: usize,
++    ) -> Result<Option<usize>, MatchError> {
++        let Some(segments) = segments else {
++            let mut region = Region::new();
++            self.longest_anchored.match_at(
++                line,
++                start,
++                Some(&mut region),
++                SearchOptions::SEARCH_OPTION_NONE,
++            )?;
++            return Ok(region.pos(0).map(|(_, end)| end));
++        };
++        // `search_leftmost` leaves `first` at the matching segment.
++        let Some(&(seg_start, seg_end)) = segments.get(first) else {
++            return Ok(None);
++        };
++        let segment = &line[seg_start..seg_end];
+         let mut region = Region::new();
+-        self.longest_anchored
+-            .match_at(line, start, Some(&mut region))?;
+-        Ok(region.pos(0).map(|(_, end)| end))
++        self.longest_anchored.match_at(
++            segment,
++            start - seg_start,
++            Some(&mut region),
++            segment_options(line, seg_start, seg_end),
++        )?;
++        Ok(region.pos(0).map(|(_, end)| end + seg_start))
+     }
+ 
+     /// True if any match exists in `line` (including zero-length).
+-    fn is_match(&self, line: &[u8]) -> Result<bool, MatchError> {
+-        Ok(self.leftmost.search(line, 0, None)?.is_some())
++    fn is_match(
++        &self,
++        line: &[u8],
++        segments: Option<&[(usize, usize)]>,
++    ) -> Result<bool, MatchError> {
++        let Some(segments) = segments else {
++            return Ok(self
++                .leftmost
++                .search(line, 0, None, SearchOptions::SEARCH_OPTION_NONE)?
++                .is_some());
++        };
++        for &(seg_start, seg_end) in segments {
++            if self
++                .leftmost
++                .search(
++                    &line[seg_start..seg_end],
++                    0,
++                    None,
++                    segment_options(line, seg_start, seg_end),
++                )?
++                .is_some()
++            {
++                return Ok(true);
++            }
++        }
++        Ok(false)
++    }
++}
++
++/// Split around invalid UTF-8 so matches cannot cross it. Include empty runs;
++/// return `None` when the entire line is valid.
++fn utf8_segments(line: &[u8]) -> Option<Vec<(usize, usize)>> {
++    let mut err = std::str::from_utf8(line).err()?;
++    let mut segments = Vec::new();
++    let mut pos = 0;
++    loop {
++        let end = pos + err.valid_up_to();
++        segments.push((pos, end));
++        pos = end + err.error_len().unwrap_or(line.len() - end);
++        match std::str::from_utf8(&line[pos..]) {
++            Ok(_) => {
++                segments.push((pos, line.len()));
++                return Some(segments);
++            }
++            Err(e) => err = e,
++        }
++    }
++}
++
++/// A run that does not touch the start or end of `line` must not let `^` or
++/// `$` match at its edge.
++fn segment_options(line: &[u8], seg_start: usize, seg_end: usize) -> SearchOptions {
++    let mut options = SearchOptions::SEARCH_OPTION_NONE;
++    if seg_start > 0 {
++        options |= SearchOptions::SEARCH_OPTION_NOTBOL;
++    }
++    if seg_end < line.len() {
++        options |= SearchOptions::SEARCH_OPTION_NOTEOL;
+     }
++    options
+ }
+ 
+ struct OnigRegex {
+@@ -560,6 +698,7 @@ impl OnigRegex {
+         line: &[u8],
+         offset: usize,
+         region: Option<&mut Region>,
++        options: SearchOptions,
+     ) -> Result<Option<usize>, MatchError> {
+         debug_assert!(offset <= line.len());
+         // SAFETY: `offset` is bounded by `line.len()`, all byte pointers are
+@@ -575,7 +714,7 @@ impl OnigRegex {
+                 start,
+                 end,
+                 region_ptr(region),
+-                SearchOptions::SEARCH_OPTION_NONE.bits(),
++                options.bits(),
+             )
+         };
+         onig_match_result(result)
+@@ -586,6 +725,7 @@ impl OnigRegex {
+         line: &[u8],
+         offset: usize,
+         region: Option<&mut Region>,
++        options: SearchOptions,
+     ) -> Result<Option<usize>, MatchError> {
+         debug_assert!(offset <= line.len());
+         // SAFETY: `offset` is bounded by `line.len()`, all byte pointers are
+@@ -599,7 +739,7 @@ impl OnigRegex {
+                 line.as_ptr().add(line.len()),
+                 at,
+                 region_ptr(region),
+-                SearchOptions::SEARCH_OPTION_NONE.bits(),
++                options.bits(),
+             )
+         };
+         onig_match_result(result)
+diff --git a/tests/test_grep.rs b/tests/test_grep.rs
+index 523a493..928f877 100644
+--- a/tests/test_grep.rs
++++ b/tests/test_grep.rs
+@@ -2622,6 +2622,125 @@ fn ere_trailing_backslash_is_error() {
+         .no_stdout();
+ }
+ 
++#[test]
++fn dot_and_negated_matchers_skip_invalid_utf8() {
++    // A byte that does not start a valid character is not a character, so
++    // `.`, `\S` and `-x '.*'` must not step over it.
++    let input = &b"ok\nz\xffz\nz\xc0\x80z\nz\xe4\xb8\xadz\n"[..];
++    let cases: &[&[&str]] = &[
++        &["-a", "-c", "z.z"],
++        &["-a", "-c", "-E", r"z\Sz"],
++        &["-a", "-c", "-E", "z[^a]z"],
++    ];
++    for args in cases {
++        let (_s, mut c) = ucmd();
++        c.env("LC_ALL", "C.UTF-8")
++            .args(args)
++            .pipe_in(input)
++            .succeeds()
++            .stdout_only("1\n");
++    }
++
++    // A pattern file keeps Windows wildcard expansion from rewriting `.*`.
++    let (scene, mut c) = ucmd();
++    scene.fixtures.write("patterns", ".*\n");
++    c.env("LC_ALL", "C.UTF-8")
++        .args(&["-a", "-v", "-x", "-f", "patterns"])
++        .pipe_in(input)
++        .succeeds()
++        .stdout_only_bytes(&b"z\xffz\nz\xc0\x80z\n"[..]);
++}
++
++#[test]
++fn anchors_still_match_only_at_line_edges_around_invalid_utf8() {
++    let (_s, mut c) = ucmd();
++    c.env("LC_ALL", "C.UTF-8")
++        .args(&["-a", "-c", "^b"])
++        .pipe_in(&b"a\xffb\n"[..])
++        .fails_with_code(1)
++        .stdout_only("0\n");
++    let (_s, mut c) = ucmd();
++    c.env("LC_ALL", "C.UTF-8")
++        .args(&["-a", "-c", "a$"])
++        .pipe_in(&b"a\xffb\n"[..])
++        .fails_with_code(1)
++        .stdout_only("0\n");
++    let (_s, mut c) = ucmd();
++    c.env("LC_ALL", "C.UTF-8")
++        .args(&["-a", "-o", "^a.*"])
++        .pipe_in(&b"a\xffb\nab\n"[..])
++        .succeeds()
++        .stdout_only("a\nab\n");
++}
++
++#[test]
++fn only_matching_on_many_invalid_utf8_bytes_stays_linear() {
++    // One line with 200,000 valid runs separated by invalid bytes. Looking each
++    // match up from the first run again would take minutes; a cursor that
++    // keeps its place finishes in about a second.
++    let runs = 200_000;
++    let input = b"a\xff".repeat(runs);
++    let expected = "a\n".repeat(runs);
++    let (_s, mut c) = ucmd();
++    c.env("LC_ALL", "C.UTF-8")
++        .args(&["-a", "-o", "a"])
++        .pipe_in(input.clone())
++        .succeeds()
++        .stdout_only(&expected);
++    let (_s, mut c) = ucmd();
++    c.env("LC_ALL", "C.UTF-8")
++        .args(&["-a", "-o", "-e", "a", "-e", "b"])
++        .pipe_in(input)
++        .succeeds()
++        .stdout_only(&expected);
++}
++
++#[test]
++fn ascii_and_utf8_lines_around_invalid_lines_keep_their_matches() {
++    // Lines with and without invalid bytes, ASCII and multibyte, in one input.
++    let input = &b"abc\nz\xffz\ncaf\xc3\xa9 z.z\nz\xc3\xa9z\nxyz\n"[..];
++    let (_s, mut c) = ucmd();
++    c.env("LC_ALL", "C.UTF-8")
++        .args(&["-a", "-n", "z.z"])
++        .pipe_in(input)
++        .succeeds()
++        .stdout_only("3:caf\u{e9} z.z\n4:z\u{e9}z\n");
++}
++
++#[test]
++fn byte_locales_match_non_ascii_bytes() {
++    let input = &b"a\nz\xffz\nb\n"[..];
++    for locale in ["C", "POSIX"] {
++        let (_scene, mut cmd) = ucmd();
++        cmd.env("LC_ALL", locale)
++            .env("LC_CTYPE", "C.UTF-8")
++            .env("LANG", "C.UTF-8")
++            .args(&["-a", "-c", "z.z"])
++            .pipe_in(input)
++            .succeeds()
++            .stdout_only("1\n");
++
++        let (_scene, mut cmd) = ucmd();
++        cmd.env("LC_ALL", "")
++            .env("LC_CTYPE", locale)
++            .env("LANG", "C.UTF-8")
++            .args(&["-a", "-o", "z.z"])
++            .pipe_in(input)
++            .succeeds()
++            .stdout_only_bytes(&b"z\xffz\n"[..]);
++    }
++
++    let (scene, mut cmd) = ucmd();
++    scene.fixtures.write_bytes("binary-input", b"a\n\xff\nb\n");
++    cmd.env("LC_ALL", "")
++        .env("LC_CTYPE", "")
++        .env("LANG", "C")
++        .args(&[".", "binary-input"])
++        .succeeds()
++        .stdout_is("a\n")
++        .stderr_contains("binary file matches");
++}
++
+ #[cfg(unix)]
+ #[test]
+ fn non_utf8_pattern_file_name_and_label() {

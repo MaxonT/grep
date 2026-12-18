@@ -1,0 +1,20 @@
+name: grep-234-current-main-tests
+on:
+  push:
+    branches: ['tmp/ci-grep-234-current-main-20261218']
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Check and apply preserved patch
+        run: |
+          git apply --check .github/grep-234-current-main.patch
+          git apply .github/grep-234-current-main.patch
+          git diff --check
+      - name: Test patched tree
+        run: cargo test --locked -j 2
